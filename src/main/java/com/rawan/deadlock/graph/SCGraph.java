@@ -63,9 +63,9 @@ public class SCGraph {
     private final Map<String, List<SQLStatement>> transactionStatements;
     
     public SCGraph() {
-        this.adjacencyList = new HashMap<>();
-        this.vertices = new HashSet<>();
-        this.transactionStatements = new HashMap<>();
+        this.adjacencyList = new LinkedHashMap<>();
+        this.vertices = new LinkedHashSet<>();
+        this.transactionStatements = new LinkedHashMap<>();
     }
     
     /**
@@ -147,67 +147,100 @@ public class SCGraph {
     }
     
     /**
-     * Finds all cycles in the graph using depth-first search.
-     * 
+     * Finds every statement-level cycle that realizes the given transaction cycle
+     * t0 -> t1 -> ... -> t(k-1) -> t0. In each transaction the cycle enters at a
+     * statement, takes one S-edge to the next statement, and leaves on a C-edge
+     * to the next transaction. All combinations are enumerated.
+     *
+     * @param txOrder transaction IDs in cycle order
      * @return a list of cycles, where each cycle is a list of SQL statements
+     */
+    public List<List<SQLStatement>> findCycles(List<String> txOrder) {
+        List<List<SQLStatement>> cycles = new ArrayList<>();
+        if (txOrder == null || txOrder.size() < 2) {
+            return cycles;
+        }
+        List<List<SQLStatement>> statementsByTransaction = new ArrayList<>();
+        for (String id : txOrder) {
+            List<SQLStatement> statements = transactionStatements.get(id);
+            if (statements == null || statements.size() < 2) {
+                return cycles;
+            }
+            statementsByTransaction.add(statements);
+        }
+        extend(0, statementsByTransaction, new ArrayList<>(), cycles);
+        return cycles;
+    }
+
+    /**
+     * Enumerates every elementary alternating S/C cycle in the graph.
+     * Intended for small graphs; the analyzer uses {@link #findCycles(List)}.
      */
     public List<List<SQLStatement>> findCycles() {
         List<List<SQLStatement>> cycles = new ArrayList<>();
-        Set<SQLStatement> visited = new HashSet<>();
-        Set<SQLStatement> recursionStack = new HashSet<>();
-        Deque<SQLStatement> path = new ArrayDeque<>();
-        
-        for (SQLStatement vertex : vertices) {
-            if (!visited.contains(vertex)) {
-                findCyclesUtil(vertex, visited, recursionStack, path, cycles);
-            }
+        List<SQLStatement> order = new ArrayList<>(vertices);
+        Map<SQLStatement, Integer> index = new IdentityHashMap<>();
+        for (int i = 0; i < order.size(); i++) {
+            index.put(order.get(i), i);
         }
-        
+        for (SQLStatement start : order) {
+            List<SQLStatement> path = new ArrayList<>();
+            path.add(start);
+            enumerateAlternating(start, start, null, null, index, path, cycles);
+        }
         return cycles;
     }
-    
-    /**
-     * Utility method for cycle detection using DFS.
-     * Uses a path stack to track the current DFS path for correct cycle reconstruction.
-     */
-    private void findCyclesUtil(SQLStatement current, Set<SQLStatement> visited, 
-                                Set<SQLStatement> recursionStack, Deque<SQLStatement> path,
-                                List<List<SQLStatement>> cycles) {
-        visited.add(current);
-        recursionStack.add(current);
-        path.push(current);
-        
+
+    private void enumerateAlternating(SQLStatement start, SQLStatement current, EdgeType last,
+                                      EdgeType first, Map<SQLStatement, Integer> index,
+                                      List<SQLStatement> path, List<List<SQLStatement>> cycles) {
         List<Edge> edges = adjacencyList.get(current);
-        if (edges != null) {
-            for (Edge edge : edges) {
-                SQLStatement neighbor = edge.getTarget();
-                
-                if (!visited.contains(neighbor)) {
-                    findCyclesUtil(neighbor, visited, recursionStack, path, cycles);
-                } else if (recursionStack.contains(neighbor)) {
-                    // Back-edge found - extract cycle as subpath from neighbor to current
-                    List<SQLStatement> cycle = new ArrayList<>();
-                    for (SQLStatement node : path) {
-                        cycle.add(node);
-                        if (node == neighbor) {
-                            break;
-                        }
-                    }
-                    // Reverse since Deque iteration is top-first (current→...→neighbor)
-                    Collections.reverse(cycle);
-                    
-                    // Validate that the cycle alternates S→C→S→C
-                    if (cycle.size() >= 2 && isValidDeadlockCycle(cycle)) {
-                        cycles.add(cycle);
-                    }
+        if (edges == null) {
+            return;
+        }
+        for (Edge edge : edges) {
+            if (edge.getType() == last) {
+                continue;
+            }
+            SQLStatement next = edge.getTarget();
+            if (next == start) {
+                if (first != null && edge.getType() != first && isValidDeadlockCycle(path)) {
+                    cycles.add(new ArrayList<>(path));
                 }
+            } else if (index.get(next) > index.get(start) && !path.contains(next)) {
+                path.add(next);
+                enumerateAlternating(start, next, edge.getType(),
+                    first == null ? edge.getType() : first, index, path, cycles);
+                path.remove(path.size() - 1);
             }
         }
-        
-        path.pop();
-        recursionStack.remove(current);
     }
-    
+
+    private void extend(int transactionIndex, List<List<SQLStatement>> statementsByTransaction,
+                        List<SQLStatement> path, List<List<SQLStatement>> cycles) {
+        int transactionCount = statementsByTransaction.size();
+        if (transactionIndex == transactionCount) {
+            if (findEdgeType(path.get(path.size() - 1), path.get(0)) == EdgeType.C_EDGE) {
+                cycles.add(new ArrayList<>(path));
+            }
+            return;
+        }
+        List<SQLStatement> transactionStatements = statementsByTransaction.get(transactionIndex);
+        for (int i = 0; i + 1 < transactionStatements.size(); i++) {
+            SQLStatement entry = transactionStatements.get(i);
+            SQLStatement exit = transactionStatements.get(i + 1);
+            if (transactionIndex > 0
+                && findEdgeType(path.get(path.size() - 1), entry) != EdgeType.C_EDGE) {
+                continue;
+            }
+            path.add(entry);
+            path.add(exit);
+            extend(transactionIndex + 1, statementsByTransaction, path, cycles);
+            path.remove(path.size() - 1);
+            path.remove(path.size() - 1);
+        }
+    }
+
     /**
      * Validates that a candidate cycle strictly alternates between S-edges and C-edges.
      * WeSEER requires deadlock cycles to follow the pattern: S → C → S → C → ...
@@ -225,31 +258,17 @@ public class SCGraph {
             return false;
         }
         
-        // 2. Determine edge types by comparing transactionIds (strip _instance2 suffix)
-        //    Fall back to graph edge type if transactionIds are not available
+        // 2. Determine edge types from the graph; transaction-ID comparisons can
+        //    misclassify C-edges between a transaction and its concurrent copy.
         boolean[] isSEdge = new boolean[cycle.size()];
         for (int i = 0; i < cycle.size(); i++) {
-            SQLStatement current = cycle.get(i);
-            SQLStatement next = cycle.get((i + 1) % cycle.size());
-            
-            String txCurrent = current.getTransactionId();
-            String txNext = next.getTransactionId();
-            
-            if (txCurrent != null && txNext != null) {
-                String cleanCurrent = txCurrent.replaceAll("_instance2$", "");
-                String cleanNext = txNext.replaceAll("_instance2$", "");
-                // same transactionId → S-edge, different → C-edge
-                isSEdge[i] = cleanCurrent.equals(cleanNext);
-            } else {
-                // Fall back to graph edge type
-                EdgeType edgeType = findEdgeType(current, next);
-                if (edgeType == null) {
-                    return false;
-                }
-                isSEdge[i] = (edgeType == EdgeType.S_EDGE);
+            EdgeType edgeType = findEdgeType(cycle.get(i), cycle.get((i + 1) % cycle.size()));
+            if (edgeType == null) {
+                return false;
             }
+            isSEdge[i] = edgeType == EdgeType.S_EDGE;
         }
-        
+
         // 3. Verify strict alternation — consecutive same-type edges are invalid
         for (int i = 0; i < cycle.size(); i++) {
             int nextIdx = (i + 1) % cycle.size();
@@ -286,7 +305,7 @@ public class SCGraph {
      * @return set of all SQL statements
      */
     public Set<SQLStatement> getVertices() {
-        return new HashSet<>(vertices);
+        return new LinkedHashSet<>(vertices);
     }
     
     /**

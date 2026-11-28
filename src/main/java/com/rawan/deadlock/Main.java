@@ -208,7 +208,11 @@ public class Main {
                 System.err.println("Warning: Failed to save HTML report - " + e.getMessage());
             }
         }
-        
+
+        java.nio.file.Files.writeString(
+            java.nio.file.Paths.get(outputDir, "deadlock-candidates.json"),
+            reporter.candidatesToJson(result));
+
         // Step 5: Print summary
         System.out.println();
         System.out.println("========================================");

@@ -35,7 +35,7 @@ import java.util.stream.Collectors;
 public class DeadlockAnalyzer {
     
     private static final Logger logger = LoggerFactory.getLogger(DeadlockAnalyzer.class);
-    
+    private final Map<List<SQLStatement>, String> phase3Verdicts = new IdentityHashMap<>();
     private Context z3Context;
     private IndexAnalyzer indexAnalyzer;
     private LockGenerator lockGenerator;
@@ -52,7 +52,10 @@ public class DeadlockAnalyzer {
         private int phase1CyclesFound;
         private int phase2CyclesFound;
         private int phase3CyclesConfirmed;
-        
+        private Map<List<SQLStatement>, String> phase3Verdicts = new IdentityHashMap<>();
+        public Map<List<SQLStatement>, String> getPhase3Verdicts() { return phase3Verdicts; }
+        public void setPhase3Verdicts(Map<List<SQLStatement>, String> v) { this.phase3Verdicts = v; }
+
         public DeadlockResult() {
             this.confirmedDeadlocks = new ArrayList<>();
             this.transactionCycles = new ArrayList<>();
@@ -170,6 +173,10 @@ public class DeadlockAnalyzer {
         logger.info("Starting three-phase deadlock analysis for {} transactions", transactions.size());
         
         DeadlockResult result = new DeadlockResult();
+
+        // Overloaded methods can share a transaction ID. Give each a unique ID, otherwise
+        // two different transactions are merged by every ID-keyed check.
+        transactions = makeTransactionIdsUnique(transactions);
         
         // Register transactions with the deadlock verifier
         for (Transaction tx : transactions) {
@@ -180,6 +187,7 @@ public class DeadlockAnalyzer {
         logger.info("Phase 1: Transaction-level conflict analysis");
         List<List<Transaction>> transactionCycles = phase1TransactionLevel(transactions);
         result.setPhase1CyclesFound(transactionCycles.size());
+        transactionCycles.forEach(result::addTransactionCycle);
         logger.info("Phase 1 complete: {} transaction cycles found", transactionCycles.size());
         
         if (transactionCycles.isEmpty()) {
@@ -192,6 +200,7 @@ public class DeadlockAnalyzer {
         Map<List<SQLStatement>, SCGraph> cycleToGraph = new HashMap<>();
         List<List<SQLStatement>> coarseGrainedCycles = phase2CoarseGrained(transactionCycles, cycleToGraph);
         result.setPhase2CyclesFound(coarseGrainedCycles.size());
+        coarseGrainedCycles.forEach(result::addCoarseGrainedCycle);
         logger.info("Phase 2 complete: {} coarse-grained cycles found", coarseGrainedCycles.size());
         
         if (coarseGrainedCycles.isEmpty()) {
@@ -202,6 +211,7 @@ public class DeadlockAnalyzer {
         // Phase 3: Fine-grained verification
         logger.info("Phase 3: Fine-grained lock modeling and Z3 verification");
         List<List<SQLStatement>> confirmedDeadlocks = phase3FineGrained(coarseGrainedCycles, cycleToGraph);
+        result.setPhase3Verdicts(phase3Verdicts);
         result.setPhase3CyclesConfirmed(confirmedDeadlocks.size());
         logger.info("Phase 3 complete: {} deadlocks confirmed", confirmedDeadlocks.size());
         
@@ -210,12 +220,12 @@ public class DeadlockAnalyzer {
         logger.info("After deduplication: {} unique deadlocks", confirmedDeadlocks.size());
         
         // Populate result
-        for (List<Transaction> txCycle : transactionCycles) {
-            result.addTransactionCycle(txCycle);
-        }
-        for (List<SQLStatement> cycle : coarseGrainedCycles) {
-            result.addCoarseGrainedCycle(cycle);
-        }
+//        for (List<Transaction> txCycle : transactionCycles) {
+//            result.addTransactionCycle(txCycle);
+//        }
+//        for (List<SQLStatement> cycle : coarseGrainedCycles) {
+//            result.addCoarseGrainedCycle(cycle);
+//        }
         for (List<SQLStatement> deadlock : confirmedDeadlocks) {
             result.addConfirmedDeadlock(deadlock);
         }
@@ -357,12 +367,12 @@ public class DeadlockAnalyzer {
         }
         
         // Build transaction conflict graph
-        Map<Transaction, Set<Transaction>> conflictGraph = new HashMap<>();
+        Map<Transaction, Set<Transaction>> conflictGraph = new LinkedHashMap<>();
         Map<String, Transaction> txMap = new HashMap<>();
         
         // Initialize graph
         for (Transaction tx : allInstances) {
-            conflictGraph.put(tx, new HashSet<>());
+            conflictGraph.put(tx, new LinkedHashSet<>());
             txMap.put(tx.getTransactionId(), tx);
         }
         
@@ -420,6 +430,33 @@ public class DeadlockAnalyzer {
         return duplicate;
     }
 
+    private List<Transaction> makeTransactionIdsUnique(List<Transaction> transactions) {
+        Map<String, Integer> seen = new HashMap<>();
+        Set<String> usedIds = new HashSet<>();
+        for (Transaction tx : transactions) {
+            usedIds.add(tx.getTransactionId());
+        }
+        List<Transaction> unique = new ArrayList<>(transactions.size());
+        for (Transaction tx : transactions) {
+            String id = tx.getTransactionId();
+            int n = seen.merge(id, 1, Integer::sum);
+            if (n == 1) {
+                unique.add(tx);
+            } else {
+                String newId = id + "_overload" + n;
+                while (usedIds.contains(newId)) {
+                    n++;
+                    newId = id + "_overload" + n;
+                }
+                usedIds.add(newId);
+                seen.put(id, n);
+                logger.warn("Duplicate transaction ID {} renamed to {}", id, newId);
+                unique.add(duplicateTransaction(tx, newId));
+            }
+        }
+        return unique;
+    }
+
     /**
      * Checks if tx1 has a WRITE operation on a table that tx2 also accesses (read or write).
      */
@@ -472,61 +509,57 @@ public class DeadlockAnalyzer {
                type == SQLStatement.StatementType.DELETE;
     }
     
+    /** Maximum number of transactions in a reported cycle (env PREDLOCK_MAX_CYCLE_TX). */
+    static final int MAX_CYCLE_TX = readMaxCycleTx();
+
+    private static int readMaxCycleTx() {
+        String value = System.getenv("PREDLOCK_MAX_CYCLE_TX");
+        try {
+            return value == null || value.isBlank() ? 2 : Math.max(2, Integer.parseInt(value.trim()));
+        } catch (NumberFormatException e) {
+            return 2;
+        }
+    }
+
     /**
-     * Finds cycles in the directed transaction conflict graph using DFS.
+     * Enumerates every elementary cycle of at most MAX_CYCLE_TX transactions.
+     * Each cycle is reported once, starting at its lowest-index transaction.
      */
     private List<List<Transaction>> findTransactionCycles(Map<Transaction, Set<Transaction>> graph) {
         List<List<Transaction>> cycles = new ArrayList<>();
-        Set<Transaction> visited = new HashSet<>();
-        Set<Transaction> recursionStack = new HashSet<>();
-        Deque<Transaction> path = new ArrayDeque<>();
-        
-        for (Transaction tx : graph.keySet()) {
-            if (!visited.contains(tx)) {
-                findTransactionCyclesUtil(tx, visited, recursionStack, path, graph, cycles);
-            }
+        List<Transaction> order = new ArrayList<>(graph.keySet());
+        Map<Transaction, Integer> index = new IdentityHashMap<>();
+        for (int i = 0; i < order.size(); i++) {
+            index.put(order.get(i), i);
         }
-        
+        logger.info("Phase 1: enumerating transaction cycles of up to {} transactions", MAX_CYCLE_TX);
+        for (Transaction start : order) {
+            List<Transaction> path = new ArrayList<>();
+            path.add(start);
+            findTransactionCyclesUtil(start, start, index, graph, path, cycles);
+        }
         return cycles;
     }
-    
-    /**
-     * DFS utility for finding directed transaction cycles.
-     * Uses a per-path Deque stack to correctly reconstruct cycles.
-     */
-    private void findTransactionCyclesUtil(Transaction current, Set<Transaction> visited,
-                                          Set<Transaction> recursionStack,
-                                          Deque<Transaction> path,
+
+    private void findTransactionCyclesUtil(Transaction start, Transaction current,
+                                          Map<Transaction, Integer> index,
                                           Map<Transaction, Set<Transaction>> graph,
+                                          List<Transaction> path,
                                           List<List<Transaction>> cycles) {
-        visited.add(current);
-        recursionStack.add(current);
-        path.push(current);
-        
+        int startIdx = index.get(start);
         for (Transaction neighbor : graph.get(current)) {
-            if (!visited.contains(neighbor)) {
-                findTransactionCyclesUtil(neighbor, visited, recursionStack, path, graph, cycles);
-            } else if (recursionStack.contains(neighbor)) {
-                // Found a directed cycle - reconstruct from path stack
-                List<Transaction> cycle = new ArrayList<>();
-                // Walk the path from top until we find neighbor
-                for (Transaction node : path) {
-                    cycle.add(node);
-                    if (node == neighbor) {
-                        break;
-                    }
+            if (neighbor == start) {
+                if (path.size() >= 2) {
+                    cycles.add(new ArrayList<>(path));
                 }
-                // Reverse since Deque iteration is top-first (current→...→neighbor)
-                Collections.reverse(cycle);
-                
-                if (cycle.size() >= 2) {
-                    cycles.add(cycle);
-                }
+            } else if (path.size() < MAX_CYCLE_TX
+                       && index.get(neighbor) > startIdx
+                       && !path.contains(neighbor)) {
+                path.add(neighbor);
+                findTransactionCyclesUtil(start, neighbor, index, graph, path, cycles);
+                path.remove(path.size() - 1);
             }
         }
-        
-        path.pop();
-        recursionStack.remove(current);
     }
     
     /**
@@ -553,8 +586,12 @@ public class DeadlockAnalyzer {
             // Add C-edges based on table-level conflicts
             addCoarseGrainedCEdges(scGraph, txCycle);
             
-            // Find cycles in the SC-graph
-            List<List<SQLStatement>> cycles = scGraph.findCycles();
+            // Find cycles in the SC-graph following this transaction cycle's order.
+            List<String> txOrder = new ArrayList<>();
+            for (Transaction tx : txCycle) {
+                txOrder.add(tx.getTransactionId());
+            }
+            List<List<SQLStatement>> cycles = scGraph.findCycles(txOrder);
             logger.debug("Found {} coarse-grained cycles in this transaction cycle", cycles.size());
             
             // Store the SCGraph for each cycle so phase 3 can use it
@@ -641,6 +678,7 @@ public class DeadlockAnalyzer {
             SCGraph scGraph = cycleToGraph.get(cycle);
 
             if (!hasHoldAndWaitStructure(cycle, scGraph)) {
+                phase3Verdicts.put(cycle, "REJECTED_NO_HOLD_AND_WAIT");
                 logger.debug("Cycle rejected: no hold-and-wait structure (no S-edge or "
                     + "transaction contributes only one statement)");
                 continue;
@@ -649,7 +687,7 @@ public class DeadlockAnalyzer {
             if (hasLockConflicts(cycle, scGraph)) {
                 // Verify with Z3 SMT solver
                 boolean isRealDeadlock = deadlockVerifier.verifyDeadlockCycle(cycle);
-                
+                phase3Verdicts.put(cycle, isRealDeadlock ? "CONFIRMED" : "REJECTED_Z3_UNSAT");
                 if (isRealDeadlock) {
                     logger.info("Confirmed deadlock cycle: {}", formatCycle(cycle));
                     confirmedDeadlocks.add(cycle);
@@ -657,6 +695,7 @@ public class DeadlockAnalyzer {
                     logger.debug("Cycle rejected by Z3 verification (unsatisfiable path/conflict conditions)");
                 }
             } else {
+                phase3Verdicts.put(cycle, "REJECTED_NO_LOCK_CONFLICT");
                 logger.debug("Cycle has no lock conflicts, skipping Z3 verification");
             }
         }

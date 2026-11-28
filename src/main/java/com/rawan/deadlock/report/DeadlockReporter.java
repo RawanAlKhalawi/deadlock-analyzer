@@ -23,6 +23,48 @@ public class DeadlockReporter {
         this.objectMapper = new ObjectMapper();
         this.objectMapper.enable(SerializationFeature.INDENT_OUTPUT);
     }
+
+    public String candidatesToJson(DeadlockResult result) {
+        try {
+            Map<String, Object> out = new LinkedHashMap<>();
+
+            List<List<String>> p1 = new ArrayList<>();
+            for (List<Transaction> c : result.getTransactionCycles()) {
+                List<String> ids = new ArrayList<>();
+                for (Transaction t : c) ids.add(t.getTransactionId());
+                p1.add(ids);
+            }
+            out.put("phase1Count", p1.size());
+            out.put("phase1Cycles", p1);
+
+            List<Map<String, Object>> p2 = new ArrayList<>();
+            int id = 1;
+            for (List<SQLStatement> cycle : result.getCoarseGrainedCycles()) {
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("id", id++);
+                m.put("phase3Verdict", result.getPhase3Verdicts().getOrDefault(cycle, "NOT_EVALUATED"));
+                m.put("involvedTransactions", extractTransactionIds(cycle));
+                List<Map<String, Object>> stmts = new ArrayList<>();
+                for (int i = 0; i < cycle.size(); i++) {
+                    SQLStatement s = cycle.get(i);
+                    Map<String, Object> sm = new LinkedHashMap<>();
+                    sm.put("transaction", s.getTransactionId());
+                    sm.put("type", s.getStatementType().toString());
+                    sm.put("table", determineConflictTable(s, cycle, i));
+                    sm.put("conditions", s.getQueryConditions());
+                    sm.put("triggeringCode", s.getTriggeringCodeLocation());
+                    stmts.add(sm);
+                }
+                m.put("cycle", stmts);
+                p2.add(m);
+            }
+            out.put("phase2Count", p2.size());
+            out.put("phase2Cycles", p2);
+            return objectMapper.writeValueAsString(out);
+        } catch (Exception e) {
+            return "{\"error\": \"" + e.getMessage() + "\"}";
+        }
+    }
     
     /**
      * Generates DeadlockReport objects from DeadlockResult.
