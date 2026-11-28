@@ -209,9 +209,16 @@ public class Main {
             }
         }
 
-        java.nio.file.Files.writeString(
-            java.nio.file.Paths.get(outputDir, "deadlock-candidates.json"),
-            reporter.candidatesToJson(result));
+        File candidatesFile = new File(outputDir, "deadlock-candidates.json");
+        try {
+            java.nio.file.Files.writeString(
+                candidatesFile.toPath(),
+                reporter.candidatesToJson(result));
+            logger.info("Candidates saved to: {}", candidatesFile.getAbsolutePath());
+        } catch (IOException e) {
+            logger.error("Failed to save deadlock candidates", e);
+            System.err.println("Warning: Failed to save deadlock candidates - " + e.getMessage());
+        }
 
         // Step 5: Print summary
         System.out.println();

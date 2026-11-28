@@ -67,6 +67,19 @@ Reports saved to: reports/example
 
 The JSON report contains `totalDeadlocksFound` and a `deadlocks` array with the involved transactions, conflict description, cycle, and suggested fix. The HTML report provides the same analysis in a browser-readable format.
 
+## Analysis details
+
+Phase 1 enumerates every elementary transaction cycle of up to
+`PREDLOCK_MAX_CYCLE_TX` transactions. The environment variable defaults to `2`.
+Phase 2 enumerates every statement-level cycle following each transaction cycle,
+so results are complete within that bound and identical across runs.
+
+Transactions with duplicate IDs, such as overloaded methods, are renamed to
+`<id>_overload<n>`. The `deadlock-candidates.json` file lists Phase 1 cycles and
+Phase 2 cycles with their Phase 3 verdict: `CONFIRMED`,
+`REJECTED_NO_HOLD_AND_WAIT`, `REJECTED_Z3_UNSAT`, or
+`REJECTED_NO_LOCK_CONFLICT`.
+
 ## Paper
 
 This repository accompanies the paper **"PredLock: Static Code Analysis for Detecting Database Deadlocks in CI/CD Pipelines"** (under review).

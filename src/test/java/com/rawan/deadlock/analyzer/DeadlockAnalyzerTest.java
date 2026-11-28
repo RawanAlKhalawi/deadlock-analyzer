@@ -121,6 +121,30 @@ public class DeadlockAnalyzerTest {
         // Should detect transaction-level conflict
         assertTrue(result.getPhase1CyclesFound() >= 0);
     }
+
+    @Test
+    public void testDuplicateTransactionIdsRemainDistinct() {
+        Transaction tx1 = createTransaction("TX",
+            new SQLStatement(SQLStatement.StatementType.UPDATE, Arrays.asList("users"), "id = 1", 1),
+            new SQLStatement(SQLStatement.StatementType.UPDATE, Arrays.asList("orders"), "id = 1", 2)
+        );
+        Transaction tx2 = createTransaction("TX",
+            new SQLStatement(SQLStatement.StatementType.UPDATE, Arrays.asList("orders"), "id = 2", 1),
+            new SQLStatement(SQLStatement.StatementType.UPDATE, Arrays.asList("users"), "id = 2", 2)
+        );
+
+        DeadlockResult result = analyzer.analyzeDeadlocks(Arrays.asList(tx1, tx2));
+
+        assertFalse(result.getTransactionCycles().isEmpty());
+        boolean foundDistinctIdsInSameCycle = result.getTransactionCycles().stream().anyMatch(cycle -> {
+            List<String> ids = cycle.stream()
+                .map(Transaction::getTransactionId)
+                .collect(java.util.stream.Collectors.toList());
+            return ids.contains("TX") && ids.contains("TX_overload2");
+        });
+        assertTrue("Duplicate IDs should be renamed and retained as distinct transactions",
+            foundDistinctIdsInSameCycle);
+    }
     
     @Test
     public void testPhase1NoConflictReadOnly() {

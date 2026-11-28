@@ -141,6 +141,32 @@ public class SCGraphTest {
         assertTrue(cycle.contains(stmt3));
         assertTrue(cycle.contains(stmt4));
     }
+
+    @Test
+    public void testFindCyclesInTransactionOrder() {
+        graph.addTransaction(tx1);
+        graph.addTransaction(tx2);
+        graph.addCEdge(stmt2, stmt3);
+        graph.addCEdge(stmt4, stmt1);
+
+        List<List<SQLStatement>> cycles = graph.findCycles(Arrays.asList("TX1", "TX2"));
+
+        assertEquals(1, cycles.size());
+    }
+
+    @Test
+    public void testFindCyclesInTransactionOrderRequiresHoldAndWait() {
+        graph.addTransaction(tx1);
+        Transaction singleStatementTx = new Transaction("TX2");
+        singleStatementTx.addSqlStatement(stmt3);
+        graph.addTransaction(singleStatementTx);
+        graph.addCEdge(stmt2, stmt3);
+        graph.addCEdge(stmt3, stmt1);
+
+        List<List<SQLStatement>> cycles = graph.findCycles(Arrays.asList("TX1", "TX2"));
+
+        assertTrue(cycles.isEmpty());
+    }
     
     @Test
     public void testFindCyclesWithComplexCycle() {

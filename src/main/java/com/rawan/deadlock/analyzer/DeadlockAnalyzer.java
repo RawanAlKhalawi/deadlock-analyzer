@@ -165,6 +165,7 @@ public class DeadlockAnalyzer {
      * @return DeadlockResult containing all detected deadlocks
      */
     public DeadlockResult analyzeDeadlocks(List<Transaction> transactions) {
+        phase3Verdicts.clear();
         if (transactions == null || transactions.isEmpty()) {
             logger.warn("No transactions provided for analysis");
             return new DeadlockResult();
@@ -219,13 +220,7 @@ public class DeadlockAnalyzer {
         confirmedDeadlocks = deduplicateCycles(confirmedDeadlocks);
         logger.info("After deduplication: {} unique deadlocks", confirmedDeadlocks.size());
         
-        // Populate result
-//        for (List<Transaction> txCycle : transactionCycles) {
-//            result.addTransactionCycle(txCycle);
-//        }
-//        for (List<SQLStatement> cycle : coarseGrainedCycles) {
-//            result.addCoarseGrainedCycle(cycle);
-//        }
+        // Populate confirmed deadlocks.
         for (List<SQLStatement> deadlock : confirmedDeadlocks) {
             result.addConfirmedDeadlock(deadlock);
         }
