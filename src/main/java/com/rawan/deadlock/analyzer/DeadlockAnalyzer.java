@@ -254,7 +254,7 @@ public class DeadlockAnalyzer {
             // Skip cycles where all statements belong to the same transaction
             boolean allSameTx = cycle.stream()
                 .map(s -> s.getTransactionId() != null 
-                    ? s.getTransactionId().replaceAll("_instance2$", "") 
+                    ? s.getTransactionId() 
                     : "unknown")
                 .distinct()
                 .count() < 2;
@@ -291,14 +291,21 @@ public class DeadlockAnalyzer {
             }
             String key = String.join(",", smallest);
             
-            // Detect repeated-unit expansions: if cycle is a sub-pattern repeated N/K times, skip it
+            // Detect repeated-unit expansions: if cycle is a sub-pattern repeated N/K times, skip it.
+            // Instance-aware: a cycle between T and T_instance2 (two concurrent runs of the
+            // same method) is a real self-deadlock, not a repeated expansion.
+            List<String> instTokens = new ArrayList<>();
+            for (SQLStatement stmt : cycle) {
+                String txId = stmt.getTransactionId() == null ? "null" : stmt.getTransactionId();
+                instTokens.add(txId + "_" + stmt.getStatementType() + "_" + stmt.getExecutionOrder());
+            }
             boolean isRepeatedExpansion = false;
-            int n = smallest.size();
+            int n = instTokens.size();
             for (int k = 1; k < n; k++) {
                 if (n % k == 0) {
                     boolean repeated = true;
                     for (int idx = k; idx < n; idx++) {
-                        if (!smallest.get(idx).equals(smallest.get(idx % k))) {
+                        if (!instTokens.get(idx).equals(instTokens.get(idx % k))) {
                             repeated = false;
                             break;
                         }
