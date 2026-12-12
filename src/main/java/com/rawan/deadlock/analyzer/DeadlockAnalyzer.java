@@ -124,6 +124,20 @@ public class DeadlockAnalyzer {
     /**
      * Constructor with default components.
      */
+    /** Isolation levels that the analyzer can model. */
+    public enum IsolationLevel { SERIALIZABLE, REPEATABLE_READ, READ_COMMITTED;
+        public static IsolationLevel parse(String s) {
+            return valueOf(s.trim().toUpperCase().replace(' ', '_').replace('-', '_'));
+        }
+    }
+
+    private IsolationLevel isolationLevel = IsolationLevel.SERIALIZABLE;
+    private boolean insertFilter = true;
+
+    public void setIsolationLevel(IsolationLevel level) { this.isolationLevel = level; }
+    public IsolationLevel getIsolationLevel() { return isolationLevel; }
+    public void setInsertFilter(boolean enabled) { this.insertFilter = enabled; }
+
     public DeadlockAnalyzer() {
         this.z3Context = new Context();
         this.indexAnalyzer = new IndexAnalyzer();
@@ -596,6 +610,9 @@ public class DeadlockAnalyzer {
             List<List<SQLStatement>> cycles = scGraph.findCycles(txOrder);
             logger.debug("Found {} coarse-grained cycles in this transaction cycle", cycles.size());
             
+            // Isolation-aware lock modeling and INSERT-INSERT filter (Step A2)
+            cycles.removeIf(cycle -> !keepCycle(cycle, txCycle));
+
             // Store the SCGraph for each cycle so phase 3 can use it
             for (List<SQLStatement> cycle : cycles) {
                 cycleToGraph.put(cycle, scGraph);
@@ -611,6 +628,93 @@ public class DeadlockAnalyzer {
         return allCycles;
     }
     
+
+    /**
+     * Decides whether a statement-level cycle can form under the configured isolation level.
+     * A cycle lists, for each transaction i, the statement that holds a lock (index 2i)
+     * and the statement that waits (index 2i+1). The waiting statement of transaction i
+     * conflicts with the holding statement of transaction i+1.
+     *
+     * Under SERIALIZABLE, reads take S locks held until commit, so every cycle is kept.
+     * Under REPEATABLE READ and READ COMMITTED (InnoDB), plain reads take no locks, so only
+     * writes hold or request locks. The cycle is kept only if each transaction writes the
+     * table it holds and later writes the table that the next transaction holds, and these
+     * tables differ (two writes on one row only make the second transaction wait).
+     *
+     * Independently of the level, two INSERTs of new rows never wait for each other. A cycle
+     * is dropped if one of its conflicts is between two INSERTs on a table that no SELECT
+     * of the cycle reads.
+     */
+    private boolean keepCycle(List<SQLStatement> cycle, List<Transaction> txCycle) {
+        if (cycle.size() < 2 || cycle.size() % 2 != 0) {
+            return true;
+        }
+        int n = cycle.size() / 2;
+
+        if (insertFilter) {
+            Set<String> readTables = new HashSet<>();
+            for (SQLStatement s : cycle) {
+                if (s.getStatementType() == SQLStatement.StatementType.SELECT) {
+                    readTables.addAll(s.getTableNames());
+                }
+            }
+            for (int i = 0; i < n; i++) {
+                SQLStatement waiting = cycle.get(2 * i + 1);
+                SQLStatement holding = cycle.get((2 * i + 2) % cycle.size());
+                if (waiting.getStatementType() == SQLStatement.StatementType.INSERT
+                        && holding.getStatementType() == SQLStatement.StatementType.INSERT
+                        && !readTables.contains(firstTable(holding))) {
+                    logger.debug("Dropping cycle with an INSERT-INSERT conflict on {}", firstTable(holding));
+                    return false;
+                }
+            }
+        }
+
+        if (isolationLevel == IsolationLevel.SERIALIZABLE) {
+            return true;
+        }
+        Map<String, Transaction> byId = new HashMap<>();
+        for (Transaction tx : txCycle) {
+            byId.put(tx.getTransactionId(), tx);
+        }
+        for (int i = 0; i < n; i++) {
+            SQLStatement holding = cycle.get(2 * i);
+            String held = firstTable(holding);
+            String next = firstTable(cycle.get((2 * i + 2) % cycle.size()));
+            if (held == null || next == null || held.equals(next)) {
+                return false;
+            }
+            Transaction tx = byId.get(holding.getTransactionId());
+            if (tx == null || !writesInOrder(tx, held, next)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String firstTable(SQLStatement s) {
+        List<String> t = s.getTableNames();
+        return (t == null || t.isEmpty()) ? null : t.get(0);
+    }
+
+    /** True if the transaction writes table first and, later, table second. */
+    private boolean writesInOrder(Transaction tx, String first, String second) {
+        boolean seenFirst = false;
+        for (SQLStatement s : tx.getSqlStatements()) {
+            if (!isWriteOperation(s)) {
+                continue;
+            }
+            String t = firstTable(s);
+            if (seenFirst && second.equals(t)) {
+                return true;
+            }
+            if (first.equals(t)) {
+                seenFirst = true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Adds coarse-grained C-edges based on table-level conflicts.
      */

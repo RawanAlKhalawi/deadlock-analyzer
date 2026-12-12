@@ -31,6 +31,8 @@ The required options are `--traces` and `--output`. Optional options are:
 - `--timeout <seconds>` — Z3 solver timeout; defaults to `30`
 - `--format json|html|both` — report format; defaults to `both`
 - `--verbose` — enable debug logging
+- `--isolation SERIALIZABLE|REPEATABLE_READ|READ_COMMITTED` — isolation level of the deployment; defaults to `SERIALIZABLE` (also read from the `PREDLOCK_ISOLATION` environment variable). Under `REPEATABLE_READ` and `READ_COMMITTED`, plain reads take no locks (InnoDB), so only cycles of writes in opposite orders are reported.
+- `--no-insert-filter` — keep cycles whose conflicts are only between two `INSERT`s of new rows on a table that no read of the cycle accesses (dropped by default)
 
 The Docker image is published as:
 

@@ -63,6 +63,15 @@ public class Main {
         options.addOption(timeoutOption);
         options.addOption(formatOption);
         options.addOption(verboseOption);
+        options.addOption(Option.builder()
+            .longOpt("isolation")
+            .hasArg()
+            .desc("Isolation level of the deployment: SERIALIZABLE | REPEATABLE_READ | READ_COMMITTED (default: SERIALIZABLE)")
+            .build());
+        options.addOption(Option.builder()
+            .longOpt("no-insert-filter")
+            .desc("Keep cycles whose conflicts are only between two INSERTs of new rows")
+            .build());
         
         // Parse command line arguments
         CommandLineParser parser = new DefaultParser();
@@ -84,6 +93,17 @@ public class Main {
         int timeout = Integer.parseInt(cmd.getOptionValue("timeout", "30"));
         String format = cmd.getOptionValue("format", "both");
         boolean verbose = cmd.hasOption("verbose");
+        String isolationArg = cmd.getOptionValue("isolation",
+            System.getenv().getOrDefault("PREDLOCK_ISOLATION", "SERIALIZABLE"));
+        DeadlockAnalyzer.IsolationLevel isolation;
+        try {
+            isolation = DeadlockAnalyzer.IsolationLevel.parse(isolationArg);
+        } catch (IllegalArgumentException e) {
+            System.err.println("Error: Invalid isolation level: " + isolationArg);
+            System.exit(1);
+            return;
+        }
+        boolean insertFilter = !cmd.hasOption("no-insert-filter");
         
         // Configure logging level
         if (verbose) {
@@ -125,7 +145,7 @@ public class Main {
         
         try {
             // Run deadlock analysis
-            runAnalysis(tracesDir, outputDir, timeout, format);
+            runAnalysis(tracesDir, outputDir, timeout, format, isolation, insertFilter);
         } catch (Exception e) {
             logger.error("Fatal error during analysis", e);
             System.err.println("Error: Analysis failed - " + e.getMessage());
@@ -136,7 +156,8 @@ public class Main {
     /**
      * Main analysis workflow.
      */
-    private static void runAnalysis(String tracesDir, String outputDir, int timeout, String format) throws IOException {
+    private static void runAnalysis(String tracesDir, String outputDir, int timeout, String format,
+                                    DeadlockAnalyzer.IsolationLevel isolation, boolean insertFilter) throws IOException {
         logger.info("Starting WeSEER deadlock analysis");
         logger.info("Traces directory: {}", tracesDir);
         logger.info("Output directory: {}", outputDir);
@@ -164,6 +185,9 @@ public class Main {
         
         try {
             analyzer = new DeadlockAnalyzer(timeout);
+            analyzer.setIsolationLevel(isolation);
+            analyzer.setInsertFilter(insertFilter);
+            System.out.println("Isolation level: " + isolation + (insertFilter ? "" : " (INSERT-INSERT filter off)"));
             result = analyzer.analyzeDeadlocks(transactions);
         } finally {
             if (analyzer != null) {
